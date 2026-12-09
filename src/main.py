@@ -1,41 +1,44 @@
-import numpy as np
-import random
-import imageio
+"""Run the simulation and save or show the result.
 
+    python src/main.py                      # 100 ticks, saved as 200_150_750_100.mp4
+    python src/main.py -n 500 --show        # watch 500 ticks
+    python src/main.py -o run.gif --seed 7  # no ffmpeg needed for GIFs
+"""
 
+import argparse
+
+from config import EntityConfig, SimConfig
+from render import animate
 from simulation import Simulation
 
-np.random.seed(123)
-random.seed(1)
 
-def main():
-    print("simulation begins")
+def parse_args() -> argparse.Namespace:
+    defaults = SimConfig()
+    parser = argparse.ArgumentParser(description="Power & Greed in Artificial Life")
+    parser.add_argument("-n", "--iterations", type=int, default=defaults.iterations)
+    parser.add_argument("-e", "--entities", type=int, default=defaults.initial_entities)
+    parser.add_argument("--size", type=int, nargs=2, metavar=("W", "H"), default=(defaults.width, defaults.height))
+    parser.add_argument("--seed", type=int, default=123, help="random seed (default: 123)")
+    parser.add_argument("-o", "--output", help="animation file to write (.mp4 or .gif)")
+    parser.add_argument("--show", action="store_true", help="open the animation in a window")
+    parser.add_argument("--fps", type=int, default=10)
+    return parser.parse_args()
 
-    sim_params = {
-        # 'frames':30,
-        'iterations':100,
-        'initial_entities':750,
-        'x_dim': 200,
-        'y_dim': 150,
-        'res_spawn_rate':3,
-        # 'res_lifespan':7,
-        # number of internal neurons in each of the hidden layers
-        'hidden_layers': [11,7],
-    }
-    
-    entity_params = {
-        'internal_nodes': 30,
-        'p_edge':.4,
-        'p_neg_weight':.5,
-        'max_age':100,
-        'min_init_R':10,
-        'max_init_R':90,
-        'min_init_G': 10,
-        'max_init_G': 36,
-        'min_init_B': 0,
-        'max_init_B': 100,
-    }  
-    sim = Simulation(sim_params, entity_params, save_animation=True, animation_name='200_150_750_100.mp4', play_GIF=False)
-    sim.animate_simulation()
-    
-main()
+
+def main() -> None:
+    args = parse_args()
+    width, height = args.size
+    sim_cfg = SimConfig(iterations=args.iterations, initial_entities=args.entities, width=width, height=height)
+    ent_cfg = EntityConfig()
+
+    output = args.output
+    if output is None and not args.show:
+        output = f"{width}_{height}_{args.entities}_{args.iterations}.mp4"
+
+    sim = Simulation(sim_cfg, ent_cfg, seed=args.seed)
+    sim.run()
+    animate(sim.frames, output=output, show=args.show, fps=args.fps)
+
+
+if __name__ == "__main__":
+    main()

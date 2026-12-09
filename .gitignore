@@ -1,0 +1,7 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.gif
+/*.mp4
+!/50_50_50_1000.mp4

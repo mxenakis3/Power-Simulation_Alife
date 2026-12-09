@@ -1,264 +1,207 @@
-from matplotlib.animation import FuncAnimation
+"""The world: a grid of entities and resources, advanced one tick at a time."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+
 import numpy as np
-import scipy as sp
-import os
-import random
-import matplotlib.pyplot as plt
-import copy
+from scipy.spatial import KDTree
 
-from entity import Entities, Reproduction, Game
-from resource import Resource
+from config import EntityConfig, SimConfig
+from entity import INPUTS, OUTPUTS, Entity
+from interactions import play_game, wants_to_reproduce
 
-# Simulation class
+BACKGROUND = 245
+RESOURCE_COLOR = 255
+COLOR_OFFSET = 10  # keeps entities with low trait values from vanishing into black
+COLOR_SCALE = 225  # nominal maximum of a trait, used to normalise brain inputs
+
+N_NEIGHBORS = 3
+N_RESOURCES = 3
+
+Pos = tuple[int, int]
+
+
 class Simulation:
-    def __init__(self, sim_params, entity_params, save_animation=False, animation_name = None, play_GIF=False):
+    def __init__(self, sim_cfg: SimConfig, ent_cfg: EntityConfig, seed: int | None = None):
+        self.cfg = sim_cfg
+        self.ent_cfg = ent_cfg
+        self.rng = np.random.default_rng(seed)
 
-        # Boolean for if we save the animation
-        self.save_animation = save_animation
+        self.entities: dict[int, Entity] = {}
+        self.resources: dict[Pos, float] = {}
+        self.frames: list[np.ndarray] = []
+        self.population: list[int] = []  # population at the start of each tick
+        self.tick = 0
+        self._next_id = 0
 
-        # Name to save the file
-        self.animation_name = animation_name
+        self.brain_sizes = (len(INPUTS), *sim_cfg.hidden_layers, len(OUTPUTS))
+        self._input_scale = self._make_input_scale()
 
-        # play Gif or not?
-        self.play_GIF = play_GIF
+        n = sim_cfg.initial_entities
+        if n > sim_cfg.width * sim_cfg.height:
+            raise ValueError(f"{n} entities do not fit on a {sim_cfg.width}x{sim_cfg.height} grid")
+        for x, y in self._free_cells(n):
+            entity = Entity.founder(self._new_id(), x, y, self.brain_sizes, ent_cfg, self.rng)
+            self.entities[entity.id] = entity
 
-        # contains the ordered list of grids
-        self.grids = []
+    # ------------------------------------------------------------------ running
 
-        # Initialize entities
-        self.entities = Entities(sim_params, entity_params)
-        
-        # Other attributes of interest
-        self.num_entities = sim_params['initial_entities']
-        self.grid_size = sim_params['x_dim'] * sim_params['y_dim']
-        
-        # Initialize dictionary to store locations of the resources
-        res_locations = {} 
-        
-        # will allow fast location generation in high population density
-        free_squares = set()
-        
-        '''
-        MAIN LOOP:
-        '''
-        # Initialize Grid
-        for i in range(sim_params['iterations']):
-            if (len(self.entities.ent_dict) == 0):
+    def run(self, iterations: int | None = None, log_every: int = 10) -> None:
+        iterations = self.cfg.iterations if iterations is None else iterations
+        for _ in range(iterations):
+            if not self.entities:
+                print(f"tick {self.tick}: population died out")
                 break
-            background_color = np.array([245, 245, 245], dtype=np.uint8)
-            self.grid = np.full(((sim_params['y_dim']), (sim_params['x_dim']), 3), background_color, dtype=np.uint8)
-            for i in range(sim_params['x_dim']):
-                for j in range(sim_params['y_dim']):
-                    free_squares.add((i, j))
+            self.step()
+            if log_every and self.tick % log_every == 0:
+                print(f"tick {self.tick}: {len(self.entities)} entities, {len(self.resources)} resources")
 
-            # dead_ents: set of entities whose health <= 0 after simulation, or have been killed off. Initiated outside of loop. key: coordinate, value:id ex {(x_loc, y_loc) : id_code}
-            dead_ents = {}
-            
-            # new_ents: dictionary of new entities spawned from reproduction
-            new_ents = {}
+    def step(self) -> None:
+        """Advance the world by one tick."""
+        self.population.append(len(self.entities))
 
-            # ent_locations: key: entity location , value: set of entities at that location {(x_loc, y_loc): {id_1, id_2, id_3...}}
-            ent_locations = {}
-            
-            # collision_locations: key:location, value:list of entity id_codes at that location {(x_loc, y_loc): [id_1, id_2, id_3...]}
-            collision_locations = set()
-                       
-            # Unpack current entities dictionary and add locations to locations dictionaries
-            for id_code, entity in self.entities.ent_dict.items():
-                ent_location = (entity.inputs['x_loc'], entity.inputs['y_loc'])
-                # Check if entity picks up a resource:
-                if ent_location in res_locations:
-                    entity.inputs['G'] += res_locations[ent_location].value
-                    del res_locations[ent_location]
-                if ent_location not in ent_locations:
-                    ent_locations[ent_location] = set()
-                ent_locations[ent_location].add(id_code)
-                if ent_location in free_squares:
-                    free_squares.remove(ent_location)
-                
-                # If there is already an entity at that location, store the location in a set
-                if len(ent_locations[ent_location]) > 1:
-                    if ent_location not in collision_locations:
-                        collision_locations.add(ent_location)
+        occupants: dict[Pos, list[Entity]] = defaultdict(list)
+        for entity in self.entities.values():
+            occupants[entity.pos].append(entity)
 
-            # collision_events: key: id_code of entity in pairing; value: its pair; {id_code: id_code_2}
-            # Purpose of this code/dictionary is to create/store pairings of interacting entities
-            collision_events = {}
-            # For each collision location, pair up the first two entities and kill off the rest
-            for location in collision_locations:
-                entities = list(ent_locations[location])
-                collision_events[entities[0]] = entities[1] # Allow the first two entities to collide
-                # Kill off the rest of the entities at that location
-                if location not in dead_ents:
-                    dead_ents[location] = []
-                dead_ents[location].extend(entities[2:])
+        # Where entities share a square, a random two of them meet and the rest are crowded out.
+        pairs: list[tuple[Entity, Entity]] = []
+        for group in occupants.values():
+            if len(group) > 1:
+                self.rng.shuffle(group)
+                pairs.append((group[0], group[1]))
+                for crowded in group[2:]:
+                    del self.entities[crowded.id]
+                del group[2:]
 
-            # Spawn new resources if there's enough room on the grid
-            if len(free_squares) > 0:
-                
-                # res_spawn_rate variable controls how much food will spawn
-                for i in range(sim_params['res_spawn_rate']):
-                    
-                    # Initialize random location for resource
-                    res_loc = (np.random.randint(0, sim_params['x_dim']), np.random.randint(0, sim_params['y_dim']))
-                    
-                    # Generate random locations until one is found that is unique
-                    res_loc = random.sample(tuple(free_squares), 1)[0]
-                    free_squares.remove(res_loc)
-                    res_locations[res_loc] = Resource(8, res_loc[0], res_loc[1])
-                    
-            # Temporary line to display food in grid -- food will be white (255, 255, 255)
-            for key, value in res_locations.items():
-                self.grid[key[1],key[0]]=[np.uint8(255.0),np.uint8(255.0),np.uint8(255.0)]
-        
-            # Initialize KD Tree between entities
-            ent_locations_list = list(ent_locations.keys())
-            kd_tree_entities = sp.spatial.KDTree(ent_locations_list) 
-            
-            # Initialize KD Tree for nearest resource
-            res_locations_list = list(res_locations.keys())
-            kd_tree_resources = sp.spatial.KDTree(res_locations_list)
-            
+        self._spawn_resources()
+        self.frames.append(self.render())
 
-            '''
-            MAIN INNER LOOP THROUGH ENTITIES
-            '''
-            # Loop through entities and update their attributes 
-            for key, entity in self.entities.ent_dict.items():
-                
-                # Create a tuple storing location for lookups
-                coordinates = (entity.inputs['x_loc'], entity.inputs['y_loc'])
-                self.grid[coordinates[1], coordinates[0]]=[
-                    np.uint8(round(entity.inputs['R'] + 10, 0)),
-                    np.uint8(round(entity.inputs['G']+10, 0)), 
-                    np.uint8(round(entity.inputs['B']+10, 0))]
+        # Everyone observes the same snapshot of the world, then decides.
+        for entity, observation in zip(self.entities.values(), self._observe_all(occupants)):
+            entity.decide(observation)
 
-                # Nearest neighbors
-                # kd_tree_entities.query returns two items: distances to nearest neighbors, index of each neighbor in self.data (the list that was passed in to form the KD Tree)
-                # neighbor_indices: indices of locations of the nearest neighbors in list(ent_locations.keys())
+        births = []
+        for a, b in pairs:
+            play_game(a, b)
+            if wants_to_reproduce(a, b):
+                births.append(Entity.child(self._new_id(), a, b, self.ent_cfg, self.rng))
 
-                n_distances, neighbor_indices = kd_tree_entities.query(coordinates, 4) # First coordinate is always self
-                entity.inputs['x_nN_1'], entity.inputs['y_nN_1'] = (ent_locations_list[neighbor_indices[1]][0], ent_locations_list[neighbor_indices[1]][1]) if (2 <= len(ent_locations_list)) else (None, None) # If entity has a nearest neighbor, then the location of the nearest neighbor goes here. Else, move toward center
-                entity.inputs['x_nN_2'], entity.inputs['y_nN_2'] = (ent_locations_list[neighbor_indices[2]][0], ent_locations_list[neighbor_indices[2]][1]) if (3 <= len(ent_locations_list)) else (None, None)
-                entity.inputs['x_nN_3'], entity.inputs['y_nN_3'] = (ent_locations_list[neighbor_indices[3]][0], ent_locations_list[neighbor_indices[3]][1]) if (4 <= len(ent_locations_list)) else (None, None)
+        dead = []
+        for entity in self.entities.values():
+            entity.x = min(max(entity.x + entity.dx, 0), self.cfg.width - 1)
+            entity.y = min(max(entity.y + entity.dy, 0), self.cfg.height - 1)
+            entity.g += self.resources.pop(entity.pos, 0)
+            entity.age += 1
+            entity.hp -= 1
+            if entity.hp <= 0:
+                dead.append(entity.id)
+        for id in dead:
+            del self.entities[id]
 
-               
-                # Update values for colors of neighbors
-                num_neighbors = 3
-                # neighbor_queue: [(x_loc_1, y_loc_1),(x_loc_2, y_loc_2), (x_loc_3, y_loc_3)...]
-                # the previous block of code found the three nearest locations. This block of code will collect all the entities at each of those locations and concatentate them into a single queue.
-                # This queue will then be queried in the next block in order to find the colors of the nearest neighbors.
-                # If there are no nearest neighbors (ie. there is only one entity in the system), then 'neighbor_queue' will return an empty list. 
+        # Newborns appear on random empty squares, as long as there are any.
+        for child, (x, y) in zip(births, self._free_cells(len(births))):
+            child.x, child.y = x, y
+            self.entities[child.id] = child
 
-                neighbor_queue = (
-                (list(ent_locations[(entity.inputs['x_nN_1'], entity.inputs['y_nN_1'])]) if ((entity.inputs['x_nN_1'], entity.inputs['y_nN_1']) != (None, None)) else []) +
-                (list(ent_locations[(entity.inputs['x_nN_2'], entity.inputs['y_nN_2'])]) if ((entity.inputs['x_nN_2'], entity.inputs['y_nN_2']) != (None, None)) else []) +
-                (list(ent_locations[(entity.inputs['x_nN_3'], entity.inputs['y_nN_3'])]) if ((entity.inputs['x_nN_3'], entity.inputs['y_nN_3']) != (None, None)) else [])
+        self.tick += 1
+
+    # ---------------------------------------------------------------- rendering
+
+    def render(self) -> np.ndarray:
+        """The grid as an RGB image: R, G, B of each entity are its three traits."""
+        frame = np.full((self.cfg.height, self.cfg.width, 3), BACKGROUND, dtype=np.uint8)
+        if self.resources:
+            xs, ys = np.array(list(self.resources)).T
+            frame[ys, xs] = RESOURCE_COLOR
+        if self.entities:
+            ents = list(self.entities.values())
+            xs = np.array([e.x for e in ents])
+            ys = np.array([e.y for e in ents])
+            colors = np.array([e.color for e in ents]) + COLOR_OFFSET
+            frame[ys, xs] = np.clip(np.rint(colors), 0, 255).astype(np.uint8)
+        return frame
+
+    # --------------------------------------------------------------- perception
+
+    def _observe_all(self, occupants: dict[Pos, list[Entity]]) -> list[np.ndarray]:
+        """One normalised input vector per entity, in `self.entities` order (see entity.INPUTS)."""
+        center = (self.cfg.width // 2, self.cfg.height // 2)
+        ents = list(self.entities.values())
+        positions = np.array([e.pos for e in ents])
+
+        # The nearest occupied square is the entity's own, so neighbours are ranks 2..N+1.
+        locs = list(occupants)
+        _, nbr_idx = KDTree(locs).query(positions, k=list(range(2, N_NEIGHBORS + 2)))
+
+        res_locs = list(self.resources)
+        if res_locs:
+            _, res_idx = KDTree(res_locs).query(positions, k=list(range(1, N_RESOURCES + 1)))
+        else:
+            res_idx = np.full((len(ents), N_RESOURCES), 0)
+
+        observations = []
+        for entity, nbr_row, res_row in zip(ents, nbr_idx, res_idx):
+            # Missing neighbours/resources (index past the end) are treated as the grid centre.
+            nearest_res = [res_locs[i] if i < len(res_locs) else center for i in res_row]
+            nearest_nbr = [locs[i] if i < len(locs) else center for i in nbr_row]
+
+            # Colours of the first few entities found on those neighbouring squares.
+            seen = [e.color for i in nbr_row if i < len(locs) for e in occupants[locs[i]]]
+            seen = (seen + [(0, 0, 0)] * N_NEIGHBORS)[:N_NEIGHBORS]
+
+            observations.append(
+                np.array(
+                    [
+                        *entity.pos,
+                        *entity.color,
+                        entity.hp,
+                        entity.age,
+                        entity.coop_rate,
+                        *(c for loc in nearest_res for c in loc),
+                        *(c for loc in nearest_nbr for c in loc),
+                        *(c for color in seen for c in color),
+                    ],
+                    dtype=float,
                 )
+                * self._input_scale
+            )
+        return observations
 
-                # Go through each of the neighbors in the list and assign to the current entity the colors of its neighbors. 
-                for i in range(0, num_neighbors):
-                    entity.inputs[f'R_nN_{i+1}'] = self.entities.ent_dict[neighbor_queue[i]].inputs['R'] if (i < len(neighbor_queue)) else 0 # Make dimension zero to treat as normal square
-                    entity.inputs[f'G_nN_{i+1}'] = self.entities.ent_dict[neighbor_queue[i]].inputs['G'] if (i < len(neighbor_queue)) else 0
-                    entity.inputs[f'B_nN_{i+1}'] = self.entities.ent_dict[neighbor_queue[i]].inputs['B'] if (i < len(neighbor_queue)) else 0
+    def _make_input_scale(self) -> np.ndarray:
+        w, h, age = 1 / self.cfg.width, 1 / self.cfg.height, 1 / self.ent_cfg.max_age
+        trait = 1 / COLOR_SCALE
+        scale = (
+            [w, h]
+            + [trait] * 3
+            + [age, age]
+            + [1.0]
+            + [w, h] * (N_RESOURCES + N_NEIGHBORS)
+            + [trait] * 3 * N_NEIGHBORS
+        )
+        assert len(scale) == len(INPUTS)
+        return np.array(scale)
 
-                # Nearest resource calculations
-                r_distances, resource_indices = kd_tree_resources.query(coordinates, 3)
-                entity.inputs['x_nr_1'], entity.inputs['y_nr_1'] = res_locations_list[resource_indices[0]][0], res_locations_list[resource_indices[0]][1]
-                entity.inputs['x_nr_2'], entity.inputs['y_nr_2'] = res_locations_list[resource_indices[1]][0], res_locations_list[resource_indices[1]][1]
-                entity.inputs['x_nr_3'], entity.inputs['y_nr_3'] = res_locations_list[resource_indices[2]][0], res_locations_list[resource_indices[2]][1]
+    # ------------------------------------------------------------------ helpers
 
-                entity.think()
-                
-                # Handle collisions before updating location                   
-                if entity.inputs['id_code'] in collision_events.keys():
-                    ent_1, ent_2= entity, self.entities.ent_dict[collision_events[entity.inputs['id_code']]]
-                    game = Game(ent_1, ent_2)
-#                   # Update resources
-                    ent_1.inputs['G'] += game.result[0]
-                    ent_2.inputs['G'] += game.result[1]
-                    
-                    # Update trustworthiness
-                    ent_1.inputs['B'] += game.choices[0]
-                    ent_2.inputs['B'] += game.choices[1]
+    def _spawn_resources(self) -> None:
+        for cell in self._free_cells(self.cfg.resource_spawn_rate):
+            self.resources[cell] = self.cfg.resource_value
 
-                    
-                    # Reproduce only if there is space on the grid for another entity
-                    if self.num_entities < sim_params['x_dim']*sim_params['y_dim']:
-                        #  sim_params, ent_params, id_num, ent_1, ent_2
-                        reproduction_results = Reproduction(sim_params, entity_params, 
-                                                            ent_1, ent_2, self.num_entities)
-                    
-                    if reproduction_results.new_ent != None:
-                        # add new entities to the dictionary
-                        new_ents[reproduction_results.new_ent.inputs['id_code']] = reproduction_results.new_ent
-                        # Update number of entities here
-                        self.num_entities += 1
-                        
-                               
-                # Update Location
-                new_x_loc = entity.inputs['x_loc']+entity.outputs['dx']
-                if 0 <= new_x_loc <= sim_params['x_dim']-1:
-                    entity.inputs['x_loc'] = new_x_loc
+    def _free_cells(self, n: int) -> list[Pos]:
+        """Up to `n` distinct random cells holding neither an entity nor a resource."""
+        if n <= 0:
+            return []
+        taken = np.zeros((self.cfg.height, self.cfg.width), dtype=bool)
+        for x, y in self.resources:
+            taken[y, x] = True
+        for entity in self.entities.values():
+            taken[entity.y, entity.x] = True
+        free = np.flatnonzero(~taken)
+        picks = self.rng.choice(free, size=min(n, free.size), replace=False)
+        return [(int(i % self.cfg.width), int(i // self.cfg.width)) for i in picks]
 
-                new_y_loc = entity.inputs['y_loc']+entity.outputs['dy']
-                if 0 <= new_y_loc <= sim_params['y_dim']-1:
-                    entity.inputs['y_loc'] = new_y_loc
-                
-                # check for resource collection
-                if (entity.inputs['x_loc'], entity.inputs['y_loc']) in res_locations:
-                    entity.inputs['G'] += res_locations[(entity.inputs['x_loc'], entity.inputs['y_loc'])].value
-                    del res_locations[(entity.inputs['x_loc'], entity.inputs['y_loc'])]
-                    
-                # Increment age and decrement time to live
-                entity.inputs['age'] += 1
-                entity.inputs['hp'] -= 1 
-                if entity.inputs['hp'] <= 0:
-                    # Add it to the list of dead entities at that location (if the list has been initialized)
-                    if coordinates not in dead_ents:
-                        dead_ents[coordinates] = []
-                    if entity.inputs['id_code'] not in dead_ents[coordinates]:
-                        dead_ents[coordinates].append(entity.inputs['id_code'])
-                
-            # Outside of entities loop 
-            # Add grid to grids
-            self.grids.append(copy.deepcopy(self.grid))
-
-            # Delete dead entities
-            for loc, id_codes in dead_ents.items():
-                for id_code in id_codes:
-                    ent_locations[loc].remove(id_code)
-                    del self.entities.ent_dict[id_code]
-                if ent_locations[loc] == {}:
-                    free_squares.add(loc)
-
-            # Add newly spawned entities back into the entity dictionary for next sim loop
-            for id_code, new_ent in new_ents.items():
-                
-                # Generate locations that are not already in the dictionary
-                respawn_loc = random.sample(tuple(free_squares), 1)[0]
-                new_ent.inputs['x_loc'], new_ent.inputs['y_loc'] = respawn_loc[0], respawn_loc[1]
-                self.entities.ent_dict[id_code] = new_ent
-    
-    def display_grid(self, grid):
-        plt.imshow(grid)
-
-    def animate_simulation(self):
-        fig, ax = plt.subplots()
-        self.ax = ax
-        def update_plot(frame):
-            self.display_grid(self.grids[frame])
-
-            ax.set_xticks([])
-            ax.set_yticks([])
-        
-        animation = FuncAnimation(fig, update_plot, frames=len(self.grids), interval=10, repeat=True, repeat_delay=100)
-        if self.save_animation == True:
-            ffmpeg_path = r"C:\Program Files\FFmpeg\bin\ffmpeg.exe" # Put your path to ffmpeg here
-            plt.rcParams['animation.ffmpeg_path'] = ffmpeg_path
-            mp4_filename = self.animation_name
-            animation.save(mp4_filename, writer='ffmpeg', fps=10)
-        if self.play_GIF == True:
-            plt.show()
-        return animation
-    
+    def _new_id(self) -> int:
+        self._next_id += 1
+        return self._next_id - 1

@@ -12,13 +12,28 @@ The goal is to find a meaningful set of parameters and create a simulation that 
 
 A sample of the simulation is available in the MP4 file
 
+## Running it
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python src/main.py                      # 100 ticks, saved as 200_150_750_100.mp4
+.venv/bin/python src/main.py -n 500 --show        # watch 500 ticks in a window
+.venv/bin/python src/main.py -o run.gif --seed 7  # GIFs don't need ffmpeg
+```
+Saving `.mp4` needs `ffmpeg` on your PATH. Run `src/main.py --help` for all options; the remaining parameters are in `src/config.py`.
+
 ## Code Walkthrough
-The code begins with main. In main, the parameters for the simulation & individual entity are set. Then, the simulation is created. 
+- `config.py`: every tunable parameter, for the world (`SimConfig`) and for entities (`EntityConfig`).
+- `simulation.py`: the world. Each tick (`Simulation.step`):
+  1. Entities that share a square are paired at random; any beyond two are crowded out and die.
+  2. New resources (white squares) spawn on empty cells, and the frame is recorded.
+  3. Every entity observes the same snapshot of the world: its own position, traits, hp, age and cooperation rate, plus the positions of its 3 nearest resources and neighbours and the colours of those neighbours. Its brain turns that into four decisions.
+  4. Paired entities play a game and may reproduce.
+  5. Everyone moves one step, picks up any resource they land on, ages, and loses 1 hp. Entities at 0 hp die.
+  6. Newborns are placed on random empty squares.
+- `entity.py`: an entity's traits and how founders and children are created. A child averages its parents' traits and gets a checkerboard crossover of their brains, plus a small random mutation.
+- `brain.py`: the neural network: sparse random weights, tanh layers, outputs rounded to -1, 0 or 1.
+- `interactions.py`: the game and the reproduction rule. The game is a prisoner's dilemma played only if neither entity abstains (`coop` = 0). Cooperating raises trustworthiness and defecting lowers it. Reproduction happens if at least one entity wants it (`reproduce` = 1) and neither refuses (-1).
+- `render.py`: turns the recorded frames into an animation.
 
-The main simulation involves initializing a dictionary of entities using the entity class. Each entity is initialized with a neural network and a set of inputs. In the think() function, it utilizes the neural network & inputs to compute outputs which drive its behavior in the next timestep. 
-
-The main simulation also spawns resources along the 2D grid, which are represented as white squares. These resources are initialized in the 'Resource' class. Entities can collect resources by 'running over' them. You will note that each entities inputs contain the location of its nearest resource. 
-
-The Game & Reproduction classes in the entity.py file show the mechanics of each. A game/ reproduction occurs only if both neighbors agree (ie. neither give a '0' in either the 'coop' or 'reproduce' output). 
 This simulation took heavy inspiration from David Randal Miller's Bio Simulation, which I found on YouTube a while ago. 
 
