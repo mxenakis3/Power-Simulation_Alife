@@ -1,15 +1,21 @@
-"""The world: a grid of entities and resources, advanced one tick at a time."""
+"""The world: a grid of entities and resources, advanced one tick at a time.
+
+Every step works on the whole population at once as arrays, on numpy (CPU) or
+CuPy (GPU); see backend.py.
+"""
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections.abc import Callable
 
 import numpy as np
-from scipy.spatial import KDTree
 
+from backend import Backend
+from brain import think
 from config import EntityConfig, SimConfig
-from entity import INPUTS, OUTPUTS, Entity
-from interactions import play_game, wants_to_reproduce
+from interactions import play_games, wants_to_reproduce
+from knn import knn
+from population import INPUTS, OUTPUTS, Population
 
 BACKGROUND = 245
 RESOURCE_COLOR = 255
@@ -19,168 +25,189 @@ COLOR_SCALE = 225  # nominal maximum of a trait, used to normalise brain inputs
 N_NEIGHBORS = 3
 N_RESOURCES = 3
 
-Pos = tuple[int, int]
-
 
 class Simulation:
-    def __init__(self, sim_cfg: SimConfig, ent_cfg: EntityConfig, seed: int | None = None):
+    def __init__(self, sim_cfg: SimConfig, ent_cfg: EntityConfig, seed: int | None = None, gpu: bool = False):
         self.cfg = sim_cfg
         self.ent_cfg = ent_cfg
-        self.rng = np.random.default_rng(seed)
+        self.be = Backend(gpu=gpu, seed=seed)
+        self.xp = self.be.xp
 
-        self.entities: dict[int, Entity] = {}
-        self.resources: dict[Pos, float] = {}
-        self.frames: list[np.ndarray] = []
+        w, h = sim_cfg.width, sim_cfg.height
+        self.resources = self.xp.zeros(w * h, dtype=self.xp.float32)  # value per cell, 0 = none
         self.population: list[int] = []  # population at the start of each tick
         self.tick = 0
         self._next_id = 0
 
         self.brain_sizes = (len(INPUTS), *sim_cfg.hidden_layers, len(OUTPUTS))
-        self._input_scale = self._make_input_scale()
+        self._input_scale = self.xp.asarray(self._make_input_scale())
 
         n = sim_cfg.initial_entities
-        if n > sim_cfg.width * sim_cfg.height:
-            raise ValueError(f"{n} entities do not fit on a {sim_cfg.width}x{sim_cfg.height} grid")
-        for x, y in self._free_cells(n):
-            entity = Entity.founder(self._new_id(), x, y, self.brain_sizes, ent_cfg, self.rng)
-            self.entities[entity.id] = entity
+        if n > w * h:
+            raise ValueError(f"{n} entities do not fit on a {w}x{h} grid")
+        self.pop = Population.empty(self.brain_sizes, self.be)
+        x, y = self._free_cells(n)
+        self.pop = Population.founders(self._new_ids(n), x, y, self.brain_sizes, ent_cfg, self.be)
 
     # ------------------------------------------------------------------ running
 
-    def run(self, iterations: int | None = None, log_every: int = 10) -> None:
+    def run(
+        self,
+        iterations: int | None = None,
+        on_frame: Callable[[np.ndarray], None] | None = None,
+        log_every: int = 10,
+    ) -> None:
+        """Advance up to `iterations` ticks, passing each rendered frame to `on_frame`."""
         iterations = self.cfg.iterations if iterations is None else iterations
         for _ in range(iterations):
-            if not self.entities:
+            if not len(self.pop):
                 print(f"tick {self.tick}: population died out")
                 break
-            self.step()
+            self.step(on_frame)
             if log_every and self.tick % log_every == 0:
-                print(f"tick {self.tick}: {len(self.entities)} entities, {len(self.resources)} resources")
+                n_res = int((self.resources > 0).sum())
+                print(f"tick {self.tick}: {len(self.pop)} entities, {n_res} resources")
 
-    def step(self) -> None:
+    def step(self, on_frame: Callable[[np.ndarray], None] | None = None) -> None:
         """Advance the world by one tick."""
-        self.population.append(len(self.entities))
-
-        occupants: dict[Pos, list[Entity]] = defaultdict(list)
-        for entity in self.entities.values():
-            occupants[entity.pos].append(entity)
+        xp, be, cfg = self.xp, self.be, self.cfg
+        self.population.append(len(self.pop))
 
         # Where entities share a square, a random two of them meet and the rest are crowded out.
-        pairs: list[tuple[Entity, Entity]] = []
-        for group in occupants.values():
-            if len(group) > 1:
-                self.rng.shuffle(group)
-                pairs.append((group[0], group[1]))
-                for crowded in group[2:]:
-                    del self.entities[crowded.id]
-                del group[2:]
+        pop = self.pop
+        cell = pop.y * cfg.width + pop.x
+        order = xp.argsort(cell + be.random64(len(pop)))  # by cell, random within a cell
+        sorted_cell = cell[order]
+        rank_sorted = xp.arange(len(pop)) - xp.searchsorted(sorted_cell, sorted_cell, side="left")
+        second = xp.flatnonzero(rank_sorted == 1)
+        rank = xp.empty_like(rank_sorted)
+        rank[order] = rank_sorted
+        keep = rank < 2
+        new_index = xp.cumsum(keep) - 1
+        a, b = new_index[order[second - 1]], new_index[order[second]]
+        pop.keep(keep, be)
 
         self._spawn_resources()
-        self.frames.append(self.render())
+        if on_frame is not None:
+            on_frame(be.to_numpy(self.render()))
 
         # Everyone observes the same snapshot of the world, then decides.
-        for entity, observation in zip(self.entities.values(), self._observe_all(occupants)):
-            entity.decide(observation)
+        decisions = think(pop.brain.layers, self._observe(), be)
+        pop.dx, pop.dy, pop.coop, pop.reproduce = (decisions[:, i] for i in range(len(OUTPUTS)))
 
-        births = []
-        for a, b in pairs:
-            play_game(a, b)
-            if wants_to_reproduce(a, b):
-                births.append(Entity.child(self._new_id(), a, b, self.ent_cfg, self.rng))
+        play_games(pop, a, b, be)
+        breeding = wants_to_reproduce(pop.reproduce[a], pop.reproduce[b])
+        pa, pb = a[breeding], b[breeding]
+        births = Population.children(self._new_ids(len(pa)), pop, pa, pb, self.ent_cfg, be)
 
-        dead = []
-        w, h = self.cfg.width, self.cfg.height
-        for entity in self.entities.values():
-            if self.cfg.wrap_edges:
-                entity.x = (entity.x + entity.dx) % w
-                entity.y = (entity.y + entity.dy) % h
-            else:
-                entity.x = min(max(entity.x + entity.dx, 0), w - 1)
-                entity.y = min(max(entity.y + entity.dy, 0), h - 1)
-            entity.g += self.resources.pop(entity.pos, 0)
-            entity.age += 1
-            entity.hp -= 1
-            if entity.hp <= 0:
-                dead.append(entity.id)
-        for id in dead:
-            del self.entities[id]
+        # Move, collect resources, age.
+        w, h = cfg.width, cfg.height
+        if cfg.wrap_edges:
+            pop.x = (pop.x + pop.dx) % w
+            pop.y = (pop.y + pop.dy) % h
+        else:
+            pop.x = xp.clip(pop.x + pop.dx, 0, w - 1)
+            pop.y = xp.clip(pop.y + pop.dy, 0, h - 1)
+        self._collect_resources()
+        pop.age += 1
+        pop.hp -= 1
+        pop.keep(pop.hp > 0, be)
 
         # Newborns appear on random empty squares, as long as there are any.
-        for child, (x, y) in zip(births, self._free_cells(len(births))):
-            child.x, child.y = x, y
-            self.entities[child.id] = child
+        x, y = self._free_cells(len(births))
+        if len(x):
+            births.keep_first(len(x))
+            births.x, births.y = x, y
+            pop.append(births, be)
 
         self.tick += 1
 
     # ---------------------------------------------------------------- rendering
 
-    def render(self) -> np.ndarray:
-        """The grid as an RGB image: R, G, B of each entity are its three traits."""
-        frame = np.full((self.cfg.height, self.cfg.width, 3), BACKGROUND, dtype=np.uint8)
-        if self.resources:
-            xs, ys = np.array(list(self.resources)).T
-            frame[ys, xs] = RESOURCE_COLOR
-        if self.entities:
-            ents = list(self.entities.values())
-            xs = np.array([e.x for e in ents])
-            ys = np.array([e.y for e in ents])
-            colors = np.array([e.color for e in ents]) + COLOR_OFFSET
-            frame[ys, xs] = np.clip(np.rint(colors), 0, 255).astype(np.uint8)
-        return frame
+    def render(self):
+        """The grid as an RGB image (on the simulation's device): R, G, B are each entity's traits."""
+        xp, cfg, pop = self.xp, self.cfg, self.pop
+        frame = xp.full((cfg.width * cfg.height, 3), BACKGROUND, dtype=xp.uint8)
+        frame[self.resources > 0] = RESOURCE_COLOR
+        colors = xp.clip(xp.rint(pop.colors(self.be) + COLOR_OFFSET), 0, 255).astype(xp.uint8)
+        frame[pop.y * cfg.width + pop.x] = colors
+        return frame.reshape(cfg.height, cfg.width, 3)
 
     # --------------------------------------------------------------- perception
 
-    def _observe_all(self, occupants: dict[Pos, list[Entity]]) -> list[np.ndarray]:
-        """One normalised input vector per entity, in `self.entities` order (see entity.INPUTS).
+    def _observe(self):
+        """One normalised input row per entity (see population.INPUTS).
 
         On a bounded grid, positions are absolute. On a wrapped grid every cell is
         equivalent, so the entity's own position is withheld (zero) and neighbours and
         resources are given as offsets from it. Absolute coordinates would jump at the
         seam and trap entities flipping back and forth across it.
         """
-        ents = list(self.entities.values())
-        positions = np.array([e.pos for e in ents])
+        xp, be, cfg, pop = self.xp, self.be, self.cfg, self.pop
+        w, h, n = cfg.width, cfg.height, len(pop)
+        pos = xp.stack([pop.x, pop.y], axis=1)
 
-        # On a wrapped grid, distances are measured around the edges.
-        boxsize = (self.cfg.width, self.cfg.height) if self.cfg.wrap_edges else None
+        # Occupied cells and who is on them (at most two per cell after crowding).
+        cell = pop.y * w + pop.x
+        order = xp.argsort(cell)
+        cells = xp.unique(cell)
+        start = xp.searchsorted(cell[order], cells, side="left")
+        count = xp.searchsorted(cell[order], cells, side="right") - start
+        first = order[start]
+        second = xp.where(count > 1, order[xp.minimum(start + 1, n - 1)], -1)
+        occupied = xp.stack([cells % w, cells // w], axis=1)
+        nbr, _ = knn(xp, occupied, pos, N_NEIGHBORS, w, h, cfg.wrap_edges, exclude_self=True)
 
-        # The nearest occupied square is the entity's own, so neighbours are ranks 2..N+1.
-        locs = list(occupants)
-        _, nbr_idx = KDTree(locs, boxsize=boxsize).query(positions, k=list(range(2, N_NEIGHBORS + 2)))
+        res_cells = xp.flatnonzero(self.resources > 0)
+        res_points = xp.stack([res_cells % w, res_cells // w], axis=1)
+        res, _ = knn(xp, res_points, pos, N_RESOURCES, w, h, cfg.wrap_edges)
 
-        res_locs = list(self.resources)
-        if res_locs:
-            _, res_idx = KDTree(res_locs, boxsize=boxsize).query(positions, k=list(range(1, N_RESOURCES + 1)))
+        # Colours of the first few entities found on the neighbouring squares, in order.
+        has_nbr = nbr < len(cells)
+        nbr_safe = xp.where(has_nbr, nbr, 0)
+        seen_ids = xp.stack([first[nbr_safe], second[nbr_safe]], axis=2)
+        seen_ids = xp.where(has_nbr[:, :, None], seen_ids, -1).reshape(n, -1)
+        present = seen_ids >= 0
+        nth = xp.cumsum(present, axis=1)
+        colors = pop.colors(be)
+        seen = xp.zeros((n, N_NEIGHBORS, 3), dtype=xp.float32)
+        for j in range(N_NEIGHBORS):
+            hit = present & (nth == j + 1)
+            who = seen_ids[xp.arange(n), xp.argmax(hit, axis=1)]
+            seen[:, j] = xp.where(hit.any(axis=1)[:, None], colors[xp.maximum(who, 0)], 0)
+
+        own = xp.zeros_like(pos) if cfg.wrap_edges else pos
+        columns = [
+            own,
+            colors,
+            pop.hp[:, None],
+            pop.age[:, None],
+            pop.coop_rate(be)[:, None],
+            self._sensed(pos, res_points, res).reshape(n, -1),
+            self._sensed(pos, occupied, nbr).reshape(n, -1),
+            seen.reshape(n, -1),
+        ]
+        return xp.concatenate([c.astype(xp.float32) for c in columns], axis=1) * self._input_scale
+
+    def _sensed(self, pos, points, nearest):
+        """How each entity perceives its nearest `points` (indices `nearest`; len(points) = none).
+
+        Bounded grid: absolute coordinates; nothing to see means the grid centre.
+        Wrapped grid: the shortest offset, going around edges if that is closer;
+        nothing to see means (0, 0).
+        """
+        xp, cfg = self.xp, self.cfg
+        found = (nearest < len(points))[:, :, None]
+        if not len(points):
+            target = xp.zeros((*nearest.shape, 2), dtype=pos.dtype)
         else:
-            res_idx = np.full((len(ents), N_RESOURCES), 0)
-
-        observations = []
-        for entity, nbr_row, res_row in zip(ents, nbr_idx, res_idx):
-            nearest_res = [self._sensed(entity, res_locs[i] if i < len(res_locs) else None) for i in res_row]
-            nearest_nbr = [self._sensed(entity, locs[i] if i < len(locs) else None) for i in nbr_row]
-            own_pos = (0, 0) if self.cfg.wrap_edges else entity.pos
-
-            # Colours of the first few entities found on those neighbouring squares.
-            seen = [e.color for i in nbr_row if i < len(locs) for e in occupants[locs[i]]]
-            seen = (seen + [(0, 0, 0)] * N_NEIGHBORS)[:N_NEIGHBORS]
-
-            observations.append(
-                np.array(
-                    [
-                        *own_pos,
-                        *entity.color,
-                        entity.hp,
-                        entity.age,
-                        entity.coop_rate,
-                        *(c for loc in nearest_res for c in loc),
-                        *(c for loc in nearest_nbr for c in loc),
-                        *(c for color in seen for c in color),
-                    ],
-                    dtype=float,
-                )
-                * self._input_scale
-            )
-        return observations
+            target = points[xp.where(found[:, :, 0], nearest, 0)]
+        if not cfg.wrap_edges:
+            center = xp.asarray([cfg.width // 2, cfg.height // 2])
+            return xp.where(found, target, center)
+        size = xp.asarray([cfg.width, cfg.height])
+        offset = (target - pos[:, None, :] + size // 2) % size - size // 2
+        return xp.where(found, offset, 0)
 
     def _make_input_scale(self) -> np.ndarray:
         w, h, age = 1 / self.cfg.width, 1 / self.cfg.height, 1 / self.ent_cfg.max_age
@@ -194,42 +221,44 @@ class Simulation:
             + [trait] * 3 * N_NEIGHBORS
         )
         assert len(scale) == len(INPUTS)
-        return np.array(scale)
+        return np.array(scale, dtype=np.float32)
 
     # ------------------------------------------------------------------ helpers
 
-    def _sensed(self, entity: Entity, target: Pos | None) -> Pos:
-        """How `entity` perceives the location `target` (None if there is nothing to see).
-
-        Bounded grid: absolute coordinates; nothing to see means the grid centre.
-        Wrapped grid: the shortest offset to `target`, going around edges if that is
-        closer; nothing to see means (0, 0).
-        """
-        w, h = self.cfg.width, self.cfg.height
-        if not self.cfg.wrap_edges:
-            return target if target is not None else (w // 2, h // 2)
-        if target is None:
-            return 0, 0
-        dx, dy = target[0] - entity.x, target[1] - entity.y
-        return (dx + w // 2) % w - w // 2, (dy + h // 2) % h - h // 2
+    def _collect_resources(self) -> None:
+        """Entities standing on a resource take it; if several do, one of them gets it."""
+        xp, pop = self.xp, self.pop
+        cell = pop.y * self.cfg.width + pop.x
+        on_resource = xp.flatnonzero(self.resources[cell] > 0)
+        if not len(on_resource):
+            return
+        _, first = xp.unique(cell[on_resource], return_index=True)
+        winners = on_resource[first]
+        pop.g[winners] += self.resources[cell[winners]]
+        self.resources[cell[winners]] = 0
 
     def _spawn_resources(self) -> None:
-        for cell in self._free_cells(self.cfg.resource_spawn_rate):
-            self.resources[cell] = self.cfg.resource_value
+        x, y = self._free_cells(self.cfg.resource_spawn_rate)
+        self.resources[y * self.cfg.width + x] = self.cfg.resource_value
 
-    def _free_cells(self, n: int) -> list[Pos]:
-        """Up to `n` distinct random cells holding neither an entity nor a resource."""
-        if n <= 0:
-            return []
-        taken = np.zeros((self.cfg.height, self.cfg.width), dtype=bool)
-        for x, y in self.resources:
-            taken[y, x] = True
-        for entity in self.entities.values():
-            taken[entity.y, entity.x] = True
-        free = np.flatnonzero(~taken)
-        picks = self.rng.choice(free, size=min(n, free.size), replace=False)
-        return [(int(i % self.cfg.width), int(i // self.cfg.width)) for i in picks]
+    def _free_cells(self, n: int):
+        """Up to `n` distinct random cells holding neither an entity nor a resource, as (x, y)."""
+        xp, be, w = self.xp, self.be, self.cfg.width
+        cells = xp.zeros(0, dtype=xp.int64)
+        if n > 0:
+            taken = self.resources > 0
+            taken[self.pop.y * w + self.pop.x] = True
+            # Usually the grid is mostly empty, so random guesses find free cells fast.
+            guesses = be.integers(0, taken.size, 4 * n + 64)
+            guesses = guesses[~taken[guesses]]
+            _, first = xp.unique(guesses, return_index=True)
+            cells = guesses[xp.sort(first)]  # distinct, in random order
+            if len(cells) < n:
+                cells = be.shuffled(xp.flatnonzero(~taken))
+            cells = cells[:n]
+        return cells % w, cells // w
 
-    def _new_id(self) -> int:
-        self._next_id += 1
-        return self._next_id - 1
+    def _new_ids(self, n: int):
+        ids = self.xp.arange(self._next_id, self._next_id + n, dtype=self.xp.int64)
+        self._next_id += n
+        return ids

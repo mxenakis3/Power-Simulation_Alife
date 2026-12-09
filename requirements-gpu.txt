@@ -1,0 +1,3 @@
+-r requirements.txt
+# CUDA 13 (driver >= 580). For CUDA 12 drivers use cupy-cuda12x[ctk] instead.
+cupy-cuda13x[ctk]>=14
