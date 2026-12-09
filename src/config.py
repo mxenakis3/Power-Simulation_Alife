@@ -9,6 +9,7 @@ class SimConfig:
     initial_entities: int = 750
     width: int = 200
     height: int = 150
+    wrap_edges: bool = False  # True: the grid is a torus and entities walking off one edge reappear on the other
     resource_spawn_rate: int = 3  # resources added per tick
     resource_value: float = 8  # wealth (G) gained by picking one up
     hidden_layers: tuple[int, ...] = (11, 7)  # neurons per hidden layer

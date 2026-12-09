@@ -18,6 +18,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-n", "--iterations", type=int, default=defaults.iterations)
     parser.add_argument("-e", "--entities", type=int, default=defaults.initial_entities)
     parser.add_argument("--size", type=int, nargs=2, metavar=("W", "H"), default=(defaults.width, defaults.height))
+    parser.add_argument("--wrap", action="store_true", help="wrap the grid edges around (torus)")
     parser.add_argument("--seed", type=int, default=123, help="random seed (default: 123)")
     parser.add_argument("-o", "--output", help="animation file to write (.mp4 or .gif)")
     parser.add_argument("--show", action="store_true", help="open the animation in a window")
@@ -28,7 +29,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     width, height = args.size
-    sim_cfg = SimConfig(iterations=args.iterations, initial_entities=args.entities, width=width, height=height)
+    sim_cfg = SimConfig(
+        iterations=args.iterations,
+        initial_entities=args.entities,
+        width=width,
+        height=height,
+        wrap_edges=args.wrap,
+    )
     ent_cfg = EntityConfig()
 
     output = args.output

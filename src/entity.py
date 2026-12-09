@@ -9,7 +9,8 @@ import numpy as np
 from brain import Brain
 from config import EntityConfig
 
-# What an entity sees each tick, in order (see Simulation._observe).
+# What an entity sees each tick, in order (see Simulation._observe_all).
+# With wrap_edges on, x/y are zero and the res_*/nbr_* coordinates are offsets from the entity.
 INPUTS = (
     "x", "y",
     "R", "G", "B",

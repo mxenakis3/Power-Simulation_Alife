@@ -89,9 +89,14 @@ class Simulation:
                 births.append(Entity.child(self._new_id(), a, b, self.ent_cfg, self.rng))
 
         dead = []
+        w, h = self.cfg.width, self.cfg.height
         for entity in self.entities.values():
-            entity.x = min(max(entity.x + entity.dx, 0), self.cfg.width - 1)
-            entity.y = min(max(entity.y + entity.dy, 0), self.cfg.height - 1)
+            if self.cfg.wrap_edges:
+                entity.x = (entity.x + entity.dx) % w
+                entity.y = (entity.y + entity.dy) % h
+            else:
+                entity.x = min(max(entity.x + entity.dx, 0), w - 1)
+                entity.y = min(max(entity.y + entity.dy, 0), h - 1)
             entity.g += self.resources.pop(entity.pos, 0)
             entity.age += 1
             entity.hp -= 1
@@ -126,26 +131,34 @@ class Simulation:
     # --------------------------------------------------------------- perception
 
     def _observe_all(self, occupants: dict[Pos, list[Entity]]) -> list[np.ndarray]:
-        """One normalised input vector per entity, in `self.entities` order (see entity.INPUTS)."""
-        center = (self.cfg.width // 2, self.cfg.height // 2)
+        """One normalised input vector per entity, in `self.entities` order (see entity.INPUTS).
+
+        On a bounded grid, positions are absolute. On a wrapped grid every cell is
+        equivalent, so the entity's own position is withheld (zero) and neighbours and
+        resources are given as offsets from it. Absolute coordinates would jump at the
+        seam and trap entities flipping back and forth across it.
+        """
         ents = list(self.entities.values())
         positions = np.array([e.pos for e in ents])
 
+        # On a wrapped grid, distances are measured around the edges.
+        boxsize = (self.cfg.width, self.cfg.height) if self.cfg.wrap_edges else None
+
         # The nearest occupied square is the entity's own, so neighbours are ranks 2..N+1.
         locs = list(occupants)
-        _, nbr_idx = KDTree(locs).query(positions, k=list(range(2, N_NEIGHBORS + 2)))
+        _, nbr_idx = KDTree(locs, boxsize=boxsize).query(positions, k=list(range(2, N_NEIGHBORS + 2)))
 
         res_locs = list(self.resources)
         if res_locs:
-            _, res_idx = KDTree(res_locs).query(positions, k=list(range(1, N_RESOURCES + 1)))
+            _, res_idx = KDTree(res_locs, boxsize=boxsize).query(positions, k=list(range(1, N_RESOURCES + 1)))
         else:
             res_idx = np.full((len(ents), N_RESOURCES), 0)
 
         observations = []
         for entity, nbr_row, res_row in zip(ents, nbr_idx, res_idx):
-            # Missing neighbours/resources (index past the end) are treated as the grid centre.
-            nearest_res = [res_locs[i] if i < len(res_locs) else center for i in res_row]
-            nearest_nbr = [locs[i] if i < len(locs) else center for i in nbr_row]
+            nearest_res = [self._sensed(entity, res_locs[i] if i < len(res_locs) else None) for i in res_row]
+            nearest_nbr = [self._sensed(entity, locs[i] if i < len(locs) else None) for i in nbr_row]
+            own_pos = (0, 0) if self.cfg.wrap_edges else entity.pos
 
             # Colours of the first few entities found on those neighbouring squares.
             seen = [e.color for i in nbr_row if i < len(locs) for e in occupants[locs[i]]]
@@ -154,7 +167,7 @@ class Simulation:
             observations.append(
                 np.array(
                     [
-                        *entity.pos,
+                        *own_pos,
                         *entity.color,
                         entity.hp,
                         entity.age,
@@ -184,6 +197,21 @@ class Simulation:
         return np.array(scale)
 
     # ------------------------------------------------------------------ helpers
+
+    def _sensed(self, entity: Entity, target: Pos | None) -> Pos:
+        """How `entity` perceives the location `target` (None if there is nothing to see).
+
+        Bounded grid: absolute coordinates; nothing to see means the grid centre.
+        Wrapped grid: the shortest offset to `target`, going around edges if that is
+        closer; nothing to see means (0, 0).
+        """
+        w, h = self.cfg.width, self.cfg.height
+        if not self.cfg.wrap_edges:
+            return target if target is not None else (w // 2, h // 2)
+        if target is None:
+            return 0, 0
+        dx, dy = target[0] - entity.x, target[1] - entity.y
+        return (dx + w // 2) % w - w // 2, (dy + h // 2) % h - h // 2
 
     def _spawn_resources(self) -> None:
         for cell in self._free_cells(self.cfg.resource_spawn_rate):

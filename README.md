@@ -18,6 +18,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python src/main.py                      # 100 ticks, saved as 200_150_750_100.mp4
 .venv/bin/python src/main.py -n 500 --show        # watch 500 ticks in a window
 .venv/bin/python src/main.py -o run.gif --seed 7  # GIFs don't need ffmpeg
+.venv/bin/python src/main.py --wrap                # edges wrap around (torus)
 ```
 Saving `.mp4` needs `ffmpeg` on your PATH. Run `src/main.py --help` for all options; the remaining parameters are in `src/config.py`.
 
