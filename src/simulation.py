@@ -13,7 +13,7 @@ import numpy as np
 from backend import Backend
 from brain import think
 from config import EntityConfig, SimConfig
-from interactions import choose_mates, play_games
+from interactions import DEFECT, choose_mates, play_games
 from knn import knn
 from population import INPUTS, OUTPUTS, Population
 from stats import Stats
@@ -91,6 +91,7 @@ class Simulation:
 
         # More than two on one square: a random two stay and the rest are crowded out.
         rank = self._random_rank(pop.y * cfg.width + pop.x)
+        self._record_deaths(rank >= 2)
         pop.keep(rank < 2, be)
 
         # Entities in the same block of squares are paired off at random to meet.
@@ -122,12 +123,21 @@ class Simulation:
         pop_mate_a, pop_mate_b = pop.decision("mate")[a], pop.decision("mate")[b]
         traits_before = pop.traits(be)  # for statistics, taken before the endowment is paid
         pa, pb = a[mating], b[mating]
-        able = (pop.wealth[pa] >= ecfg.min_breeding_wealth) & (pop.wealth[pb] >= ecfg.min_breeding_wealth)
-        able &= (pop.wealth[pa] > 0) & (pop.wealth[pb] > 0)  # a parent ruined in this tick's game has nothing to give
+        fertile = pop.fertile(ecfg, self.tick)
+        able = fertile[pa] & fertile[pb]
         pa, pb = pa[able], pb[able]
-        endowment = ecfg.endowment * (pop.wealth[pa] + pop.wealth[pb])
-        pop.wealth[pa] *= 1 - ecfg.endowment
-        pop.wealth[pb] *= 1 - ecfg.endowment
+        # Each parent gives a share of its wealth, unless it defected in this meeting's game.
+        coop = pop.decision("coop")
+        give_a = xp.where(coop[pa] == DEFECT, 0, ecfg.endowment * pop.wealth[pa])
+        give_b = xp.where(coop[pb] == DEFECT, 0, ecfg.endowment * pop.wealth[pb])
+        endowment = give_a + give_b
+        born = endowment > 0  # two defecting parents raise no child
+        pa, pb, give_a, give_b, endowment = pa[born], pb[born], give_a[born], give_b[born], endowment[born]
+        pop.wealth[pa] -= give_a
+        pop.wealth[pb] -= give_b
+        for parent in (pa, pb):
+            pop.n_children[parent] += 1
+            pop.last_birth[parent] = self.tick
         births = Population.children(self._new_ids(len(pa)), endowment, pop, pa, pb, ecfg, be)
 
         # Spending on signals: status is recent display spending; the mask is bought cover-up.
@@ -147,8 +157,14 @@ class Simulation:
             pop.x, pop.y = xp.clip(pop.x + dx, 0, w - 1), xp.clip(pop.y + dy, 0, h - 1)
         self._eat()
         pop.wealth -= pop.metabolism(ecfg)
+        pop.life_wealth += pop.wealth
+        pop.life_status += pop.status
+        pop.life_reputation += pop.shown_reputation(be)
+        pop.life_mask += pop.mask
         pop.age += 1
-        pop.keep((pop.wealth > 0) & (pop.age < pop.lifespan(ecfg)), be)
+        alive = (pop.wealth > 0) & (pop.age < pop.lifespan(ecfg))
+        self._record_deaths(~alive)
+        pop.keep(alive, be)
 
         # Newborns appear on random empty squares, as long as there are any.
         x, y = self._free_cells(len(births))
@@ -244,6 +260,7 @@ class Simulation:
             signals[:, :2],  # own attractiveness and status
             pop.reputation[:, None],  # own real record (others see it plus the mask)
             pop.mask[:, None],
+            pop.fertile(ecfg, self.tick)[:, None],
             has_partner[:, None],
             partner_signals,
             self._sensed(pos, food_points, food).reshape(n, -1),
@@ -284,6 +301,12 @@ class Simulation:
         return scale
 
     # ------------------------------------------------------------------ helpers
+
+    def _record_deaths(self, dying) -> None:
+        """Log the lifetime traits and number of children of the entities about to die."""
+        if bool(dying.any()):
+            pop, be = self.pop, self.be
+            self.stats.record_deaths(be.to_numpy(pop.lifetime_traits(be)[dying]), be.to_numpy(pop.n_children[dying]))
 
     def _random_rank(self, group, return_order: bool = False):
         """Each entity's position within its group, in a random order (0 = first)."""

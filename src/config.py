@@ -52,8 +52,12 @@ class EntityConfig:
     founder_wealth: tuple[float, float] = (50, 100)
     wealth_scale: float = 150  # wealth that counts as "rich" for brain inputs and colours
 
-    # Reproduction: needs both partners to accept. Each gives the child this share of its wealth.
+    # Reproduction: needs both partners to accept. Each gives the child this share of its wealth,
+    # except a parent who defects in the meeting where the child is conceived: it gives nothing.
     endowment: float = 0.47
+    # Reproduction is scarce: a lifetime limit, and a rest between births.
+    max_children: int = 4
+    birth_cooldown: int = 20
     # Both partners need at least this much wealth. Births continue until typical wealth falls to
     # about this level, so it sets how much surplus the population keeps above subsistence.
     min_breeding_wealth: float = 118

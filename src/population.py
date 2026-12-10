@@ -19,7 +19,7 @@ from config import EntityConfig
 # With wrap_edges on, x/y are zero and the food_*/nbr_* coordinates are offsets from the entity.
 INPUTS = (
     "x", "y",
-    "wealth", "age", "attractiveness", "status", "reputation", "mask",
+    "wealth", "age", "attractiveness", "status", "reputation", "mask", "fertile",
     "has_partner", "partner_attractiveness", "partner_status", "partner_reputation",
     "food_1_x", "food_1_y", "food_2_x", "food_2_y", "food_3_x", "food_3_y",
     "nbr_1_x", "nbr_1_y", "nbr_2_x", "nbr_2_y", "nbr_3_x", "nbr_3_y",
@@ -55,6 +55,13 @@ class Population:
     num_coop: object  # int32
     num_def: object  # int32
     last_partner: object  # int64 id of the last entity met (-1 if none)
+    n_children: object  # int32, born so far
+    last_birth: object  # int32, tick of the latest child
+    # Running sums over the entity's life, for lifetime averages (divide by age).
+    life_wealth: object  # float32
+    life_status: object  # float32
+    life_reputation: object  # float32, shown reputation
+    life_mask: object  # float32
     decisions: object  # int8, (entities, len(OUTPUTS)), latest decisions
     brain: Brains
 
@@ -71,6 +78,24 @@ class Population:
 
     def metabolism(self, cfg: EntityConfig):
         return cfg.metabolism * (1.5 - self.fitness)
+
+    def fertile(self, cfg: EntityConfig, tick: int):
+        """Able to have a child now: under the lifetime limit, rested, and rich enough."""
+        return (
+            (self.n_children < cfg.max_children)
+            & (tick - self.last_birth >= cfg.birth_cooldown)
+            & (self.wealth >= cfg.min_breeding_wealth)
+        )
+
+    def lifetime_traits(self, be: Backend):
+        """(entities, len(TRAITS)): fitness and attractiveness, and lifetime averages of the rest."""
+        xp = be.xp
+        ticks = xp.maximum(self.age, 1)
+        columns = [
+            self.fitness, self.looks, self.life_wealth / ticks, self.life_status / ticks,
+            self.character(be), self.life_reputation / ticks, self.life_mask / ticks,
+        ]  # fmt: skip
+        return xp.stack([c.astype(xp.float32) for c in columns], axis=1)
 
     def shown_reputation(self, be: Backend):
         return be.xp.clip(self.reputation + self.mask, 0, 1)
@@ -171,6 +196,8 @@ class Population:
             age=xp.zeros(n, dtype=xp.int32),
             num_coop=xp.zeros(n, dtype=xp.int32), num_def=xp.zeros(n, dtype=xp.int32),
             last_partner=xp.full(n, -1, dtype=xp.int64),
+            n_children=xp.zeros(n, dtype=xp.int32), last_birth=xp.full(n, -(10**6), dtype=xp.int32),
+            life_wealth=f32(0), life_status=f32(0), life_reputation=f32(0), life_mask=f32(0),
             decisions=xp.zeros((n, len(OUTPUTS)), dtype=xp.int8),
             brain=brain,
         )  # fmt: skip
