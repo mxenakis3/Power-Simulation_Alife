@@ -1,16 +1,25 @@
 # Power & Greed in Artificial Life
  
 ## Overview
-An artistic exploration of how the complementary forces of trust and exploitation play out in a continuous Darwinian evolution. In this simulation, entities are initialized along a 2D grid with a neural network. Their color is determined in RGB by three factors:
-+ R: Sexual Fitness, a value randomly assigned at birth and normally distributed among the population. Analogical to physical attractiveness.
-+ G: Economic Fitness, The total of an individual's resources
-+ B: Trustworthiness, A metric representing an individuals tendency to cooperate in two-player games with other individuals.
+An exploration of how three forces decide who survives and who reproduces: **natural fitness**, **wealth and status**, and **character**. Entities with small neural-network brains live on a 2D grid. They forage, meet, play a trust game, choose mates and pass on their genes.
 
-Depending on the composition of their neural network, each individual may have the ability to detect the color of their neighbors -- that is, they will be able to see how physically attractive, economically fit, and trustworthy they are. Based on this information, along with additional information about their position on the grid, their age, and other knowledge, each individual will decide on their action in the next time step. They may move, perhaps closer to a neighbor or resource. If they happen to cohabit a position on the grid with another neighbor, the neighbors may choose to reproduce and spawn a new entity derived from their genetic makeup at a random location on the grid, or engage in a two player game to earn resources. Their performance in this game will influence their color going forward. If they win the game by 'defecting' to the detriment of their neighbor, their resources will increase, but their trustworthiness will decrease. If they choose to cooperate, their trustworthiness will increase.
+Each force is modelled as a **real trait** and the **signal** others see. The interesting dynamics live in the gap between the two:
 
-The goal is to find a meaningful set of parameters and create a simulation that will reach dynamically stable behavior over a long period of time. Ideally, certain 'phenotypes' would emerge the consequences of different 'survival strategies'.
+| | Real trait | What others see | Inherited by | Costs |
+|---|---|---|---|---|
+| **Fitness** | genetic; lowers the cost of living, lengthens life | **attractiveness**: fitness plus noise | genes (average of parents, mostly harmful mutation) | nothing |
+| **Wealth** | energy; an entity dies when it runs out | **status**: recent spending on display | a share of each parent's wealth | display burns wealth |
+| **Character** | the brain's actual choices in the trust game | **reputation**: its record, plus any cover-up | the brain (crossover of parents) | covering up burns wealth; defecting exposes it |
 
-A sample of the simulation is available in the MP4 file
+When two entities meet, they see each other's signals. Each decides whether to cooperate, abstain or defect, and whether to accept the other as a mate. A child needs both to accept and both to have enough wealth, and each parent gives it a share of their wealth.
+
+**The measure:** across all meetings, how strongly each real trait and each signal predicts being accepted as a mate. Mate choice sees only signals, so a real trait counts only as far as its signal carries it. The charts show this, the averages of each trait, inequality and spending over time.
+
+Colours on the grid: by default R = attractiveness, G = status, B = shown reputation. With `--view truth`: R = fitness, G = wealth, B = character.
+
+### Current findings
+- The tuned economy (from `src/search.py`, below) holds a stable population for 5,000+ ticks on unseen seeds, with a wealth Gini around 0.3 and signals in use.
+- No strong mate preferences have evolved yet. Within any 100-tick window, every trait's effect on being accepted is under 0.1 (Cohen's d), and about 90% of meetings end in acceptance. Mating is close to unlimited, so choosiness has little payoff. Making reproduction scarcer, and running far more generations on the GPU, are the next experiments.
 
 ## Running it
 ```bash
@@ -18,8 +27,17 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python src/main.py                      # 100 ticks, saved as 200_150_750_100.mp4
 .venv/bin/python src/main.py -n 500 --show        # watch 500 ticks in a window
 .venv/bin/python src/main.py -o run.gif --seed 7  # GIFs don't need ffmpeg
-.venv/bin/python src/main.py --wrap                # edges wrap around (torus)
+.venv/bin/python src/main.py --view truth          # colour by real traits instead of signals
+.venv/bin/python src/main.py --no-wrap             # bounded grid (edges wrap by default)
 ```
+Each run also writes `<name>_stats.csv` and `<name>_stats.png` (charts over time) and prints the mate-choice summary.
+
+### Tuning the economy
+```bash
+.venv/bin/python src/search.py --workers 8 --out runs/search.jsonl
+.venv/bin/python src/main.py --params runs/best.json
+```
+`search.py` tries random settings of 12 economic parameters, then refines around the best. Each setting runs on 3 seeds and is scored only on whether the world is livable: it survives without exploding, its population stays steady, wealth inequality is realistic (Gini 0.3–0.6), and signals get used. It is deliberately not scored on which trait wins mate choice, since that's the result under study. The defaults in `src/config.py` are the best of 240 settings.
 Saving `.mp4` needs `ffmpeg` on your PATH. Run `src/main.py --help` for all options; the remaining parameters are in `src/config.py`.
 
 ### On an NVIDIA GPU
@@ -48,17 +66,19 @@ On the GPU, about half of each tick is the nearest-neighbour search. A small run
 ## Code Walkthrough
 - `config.py`: every tunable parameter, for the world (`SimConfig`) and for entities (`EntityConfig`).
 - `simulation.py`: the world. Each tick (`Simulation.step`):
-  1. Entities that share a square are paired at random; any beyond two are crowded out and die.
-  2. New resources (white squares) spawn on empty cells, and the frame is recorded.
-  3. Every entity observes the same snapshot of the world: its own position, traits, hp, age and cooperation rate, plus the positions of its 3 nearest resources and neighbours and the colours of those neighbours. Its brain turns that into four decisions.
-  4. Paired entities play a game and may reproduce.
-  5. Everyone moves one step, picks up any resource they land on, ages, and loses 1 hp. Entities at 0 hp die.
+  1. More than two entities on one square: the extras are crowded out and die. Entities in the same 3×3 block are paired off at random to meet (not the same partner twice in a row).
+  2. Food spawns on empty cells, uneaten food may spoil, and the frame is recorded.
+  3. Every entity observes the same snapshot: its own wealth, age, signals, reputation and mask; its partner's signals; and the positions of its 3 nearest food items and neighbours, with those neighbours' signals. Its brain turns that into six decisions: step x, step y, cooperate, accept a mate, display, cover up.
+  4. Pairs play the trust game; pairs who both accept, and both have enough wealth, have a child.
+  5. Display and cover-up spending is paid, everyone moves one step, eats any food it lands on, and pays its cost of living. Entities out of wealth or past their lifespan die.
   6. Newborns are placed on random empty squares.
-- `population.py`: the population as one array per trait (entity *i* is index *i* everywhere), and how founders and children are created. A child averages its parents' traits and gets a checkerboard crossover of their brains, plus a small random mutation.
+- `population.py`: the population as one array per attribute (entity *i* is index *i* everywhere), its brain inputs and outputs, and how founders and children are created.
 - `brain.py`: the neural networks: sparse random weights, tanh layers, outputs rounded to -1, 0 or 1. All brains run as one batched matrix multiply.
 - `knn.py`: exact nearest-neighbour search on the grid (bucketed into blocks), for both CPU and GPU.
 - `backend.py`: chooses numpy or CuPy.
-- `interactions.py`: the game and the reproduction rule. The game is a prisoner's dilemma played only if neither entity abstains (`coop` = 0). Cooperating raises trustworthiness and defecting lowers it. Reproduction happens if at least one entity wants it (`reproduce` = 1) and neither refuses (-1).
+- `interactions.py`: the trust game and mate choice. If neither abstains, mutual cooperation gives each a small gain (less than the cost of living, so food stays the world's limit), defecting on a cooperator steals a share of its wealth, and mutual defection costs both. Mating needs both to accept.
+- `stats.py`: per-tick statistics, the mate-choice measure and the charts.
+- `search.py`: the parameter search.
 - `render.py`: streams frames to ffmpeg for `.mp4`, or collects them for a `.gif` or a window.
 - `bench.py`: the timing script behind the table above.
 
